@@ -337,8 +337,7 @@ func TestLintTemplateChecks(t *testing.T) {
 			"[EOF]",
 		)
 
-		errs := lintFromContent(t, "template_range_spacing.scp", content)
-		assertHasMessage(t, errs, "SYNTAX: template range selector")
+		assertNoErrors(t, lintFromContent(t, "template_range_spacing.scp", content), "spaces inside a range")
 	})
 
 	t.Run("TemplateRangeCount", func(t *testing.T) {
@@ -508,7 +507,8 @@ func TestLintFlowControl(t *testing.T) {
 			"RETURN 0",
 			"ENDSWITCH",
 		},
-		"ForTimerF": {"FORTIMERF f_test", "ENDFOR"},
+		"ForTimerF":         {"FORTIMERF f_test", "ENDFOR"},
+		"EndClosesAnyBlock": {"FORCHARS 5", "WHILE 1", "IF 1", "END", "END", "END"},
 	}
 	for name, lines := range valid {
 		t.Run(name, func(t *testing.T) {
@@ -524,6 +524,7 @@ func TestLintFlowControl(t *testing.T) {
 		{"LowercaseEmptyIf", []string{"if", "endif"}, "LOGIC: empty 'IF' statement."},
 		{"ElseIf", []string{"IF 1", "ELSE IF (2)", "ENDIF"}, "LOGIC: 'ELSE IF' ignores its condition"},
 		{"MissingSpace", []string{"IF(1==1)", "ENDIF"}, "SYNTAX: missing space after 'IF'"},
+		{"MismatchedEnd", []string{"IF 1", "ENDFOR"}, "BLOCK: mismatch. 'IF' closed by 'ENDFOR'"},
 		{"Endo", []string{"DORAND 1", "RETURN 0", "ENDO"}, "TYPO: 'ENDO' found"},
 	}
 	for _, tc := range invalid {

@@ -527,8 +527,9 @@ func normalizeEndToken(token string) string {
 	}
 }
 
+// closesBlock accepts END for any block, as Sphere does.
 func closesBlock(start, end string) bool {
-	return end == blockStartToEnd[start] ||
+	return end == "END" || end == blockStartToEnd[start] ||
 		(start == "DORAND" && end == "ENDRAND") ||
 		(start == "DOSWITCH" && end == "ENDSWITCH")
 }
@@ -813,10 +814,6 @@ func validateTemplateRanges(value string) []string {
 			// Longer even lists are value/weight pairs.
 			if len(parts) > 2 && len(parts)%2 != 0 {
 				errors = append(errors, "SYNTAX: template range selector -> expected {min max} or value/weight pairs")
-				continue
-			}
-			if len(parts) == 2 && (isTemplateSpace(value[start+1]) || isTemplateSpace(value[i-1])) {
-				errors = append(errors, "SYNTAX: template range selector -> unexpected space inside {min max}")
 			}
 		}
 	}
@@ -845,10 +842,6 @@ func isRSelectorCandidate(token string) bool {
 		return false
 	}
 	return token[1] >= '0' && token[1] <= '9'
-}
-
-func isTemplateSpace(b byte) bool {
-	return b == ' ' || b == '\t'
 }
 
 func isAllDigits(value string) bool {
