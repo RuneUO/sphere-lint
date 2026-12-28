@@ -3,9 +3,10 @@ package main
 import (
 	"bufio"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
-	"regexp"
+	"strconv"
 	"strings"
 )
 
@@ -28,11 +29,6 @@ type referenceUse struct {
 	id       string
 }
 
-type referencePattern struct {
-	re       *regexp.Regexp
-	defTypes []string
-}
-
 var (
 	scriptsRoot      = "."
 	scriptExtensions = []string{".scp"}
@@ -44,22 +40,39 @@ var (
 		".github": true,
 	}
 
-	defHeaderPattern     = regexp.MustCompile(`^\[(\w+)\s+([^\]]+)\]`)
-	commentHeaderPattern = regexp.MustCompile(`(?i)^\[COMMENT(?:\s+[^\]]+)?\]`)
-	triggerPattern       = regexp.MustCompile(`(?i)^\s*ON\s*=\s*@?.+`)
-
-	refPatterns = []referencePattern{
-		{re: regexp.MustCompile(`(?i)\bi_[a-z0-9_]+\b`), defTypes: []string{"ITEMDEF"}},
-		{re: regexp.MustCompile(`(?i)\bc_[a-z0-9_]+\b`), defTypes: []string{"CHARDEF"}},
-		{re: regexp.MustCompile(`(?i)\bspawn_[a-z0-9_]+\b`), defTypes: []string{"SPAWN"}},
-		{re: regexp.MustCompile(`(?i)\bt_[a-z0-9_]+\b`), defTypes: []string{"TYPEDEF"}},
-		{re: regexp.MustCompile(`(?i)\bs_[a-z0-9_]+\b`), defTypes: []string{"SPELL"}},
-		{re: regexp.MustCompile(`(?i)\br_[a-z0-9_]+\b`), defTypes: []string{"REGIONTYPE", "AREADEF"}},
-		{re: regexp.MustCompile(`(?i)\be_[a-z0-9_]+\b`), defTypes: []string{"EVENTS"}},
-		{re: regexp.MustCompile(`(?i)\bm_[a-z0-9_]+\b`), defTypes: []string{"MENU"}},
-		{re: regexp.MustCompile(`(?i)\bd_[a-z0-9_]+\b`), defTypes: []string{"DIALOG"}},
-		{re: regexp.MustCompile(`(?i)\bf_[a-z0-9_]+\b`), defTypes: []string{"FUNCTION"}},
+	refDefTypes = map[string][]string{
+		"I":     {"ITEMDEF"},
+		"C":     {"CHARDEF"},
+		"SPAWN": {"SPAWN"},
+		"T":     {"TYPEDEF"},
+		"S":     {"SPELL"},
+		"R":     {"REGIONTYPE", "AREADEF"},
+		"E":     {"EVENTS"},
+		"M":     {"MENU"},
+		"D":     {"DIALOG"},
+		"F":     {"FUNCTION"},
 	}
+
+	templateItemDefTypes      = []string{"ITEMDEF", "TEMPLATE"}
+	templateContainerDefTypes = []string{"ITEMDEF"}
+
+	// knownSections mirrors the section names accepted by Source-X.
+	knownSections = toSet(
+		"ACCOUNT", "ADVANCE", "AREA", "AREADEF", "BLOCKIP", "BOOK", "CHAMPION", "CHARDEF", "COMMENT",
+		"DEFMESSAGE", "DEFNAME", "DIALOG", "EVENTS", "FAME", "FUNCTION", "GLOBALS", "GMPAGE", "ITEMDEF",
+		"KARMA", "KRDIALOGLIST", "LIST", "MENU", "MOONGATES", "MULTIDEF", "NAMES", "NEWBIE", "NOTOTITLES",
+		"OBSCENE", "PLEVEL", "REGIONRESOURCE", "REGIONTYPE", "RESDEFNAME", "RES_RESDEFNAME", "RESOURCELIST",
+		"RESOURCES", "ROOM", "ROOMDEF", "RUNES", "SCROLL", "SECTOR", "SERVERS", "SKILL", "SKILLCLASS",
+		"SKILLMENU", "SPAWN", "SPEECH", "SPELL", "SPHERE", "SPHERECRYPT", "STARTS", "STAT", "TELEPORTERS",
+		"TEMPLATE", "TIMERF", "TIP", "TYPEDEF", "TYPEDEFS", "WC", "WEBPAGE", "WI", "WORLDCHAR", "WORLDITEM",
+		"WORLDLISTS", "WORLDSCRIPT", "WORLDVARS", "WS",
+	)
+
+	// textSections hold free text or plain lists instead of script code.
+	textSections = toSet(
+		"BLOCKIP", "BOOK", "COMMENT", "DEFMESSAGE", "GMPAGE", "NAMES", "NOTOTITLES", "OBSCENE",
+		"RESOURCES", "RUNES", "SCROLL", "SERVERS", "STARTS", "TIP",
+	)
 
 	trackDefTypes = map[string]bool{
 		"ITEMDEF":    true,
@@ -79,30 +92,32 @@ var (
 		"TYPEDEF":    true,
 		"TEMPLATE":   true,
 		"MULTIDEF":   true,
+
+		"CHAMPION":       true,
+		"NAMES":          true,
+		"REGIONRESOURCE": true,
+		"SPEECH":         true,
+		"WEBPAGE":        true,
 	}
 
-	textKeywords = map[string]bool{
-		"SAY": true, "SYSMESSAGE": true, "MESSAGE": true, "EMOTE": true, "SAYU": true, "SAYUA": true,
-		"TITLE": true, "NAME": true, "DESC": true, "PROMPTCONSOLE": true, "BARK": true, "GROUP": true,
-		"EVENTS": true, "FLAGS": true, "RECT": true, "P": true, "AUTHOR": true, "PAGES": true,
-	}
-
-	bracketPairs = map[rune]rune{')': '(', ']': '[', '}': '{', '>': '<'}
+	textKeywords = toSet(
+		"SAY", "SAYU", "SAYUA", "EMOTE", "BARK", "MSG", "MESSAGE", "MESSAGEUA",
+		"SMSG", "SMSGL", "SMSGLEX", "SMSGU",
+		"SYSMESSAGE", "SYSMESSAGEF", "SYSMESSAGELOC", "SYSMESSAGELOCEX", "SYSMESSAGEUA",
+		"PROMPTCONSOLE", "PROMPTCONSOLEU", "WEBLINK", "LOG", "WRITE", "WRITEFILE", "WRITELINE",
+		"TITLE", "NAME", "DESC", "DESCRIPTION", "GROUP", "AUTHOR",
+	)
 
 	// dataMemberPrefixes are storage accessors whose members are tag/var/local
 	// names, not references to definitions. An identifier written as
 	// TAG0.spawn_array or VAR.f_validate must not be treated as a SPAWN/FUNCTION
 	// reference.
-	dataMemberPrefixes = map[string]bool{
-		"TAG":    true,
-		"TAG0":   true,
-		"VAR":    true,
-		"VAR0":   true,
-		"LOCAL":  true,
-		"DLOCAL": true,
-		"CTAG":   true,
-		"CTAG0":  true,
-	}
+	// DEF0/RESDEF0 are included because they explicitly allow undefined names.
+	dataMemberPrefixes = toSet(
+		"TAG", "TAG0", "DTAG", "DTAG0", "CTAG", "CTAG0", "DCTAG", "DCTAG0",
+		"VAR", "VAR0", "DVAR", "DVAR0", "LOCAL", "DLOCAL", "FLOAT", "LIST",
+		"DB", "LDB", "MDB", "DEF0", "RESDEF0",
+	)
 
 	missingArgMessages = map[string]string{
 		"WHILE":    "LOGIC: WHILE missing condition",
@@ -121,6 +136,7 @@ var (
 		"FORINSTANCES":      true,
 		"FORCHARLAYER":      true,
 		"FORCHARMEMORYTYPE": true,
+		"FORTIMERF":         true,
 	}
 
 	blockStartToEnd = map[string]string{
@@ -138,15 +154,14 @@ var (
 		"FORCONTID":         "ENDFOR",
 		"FORPLAYERS":        "ENDFOR",
 		"FORINSTANCES":      "ENDFOR",
+		"FORTIMERF":         "ENDFOR",
 		"DORAND":            "ENDDO",
 		"DOSWITCH":          "ENDDO",
 		"DOSELECT":          "ENDDO",
 		"BEGIN":             "END",
 	}
 
-	itemAssignPattern      = regexp.MustCompile(`(?i)^\s*ITEM\s*=\s*(.*)$`)
-	containerAssignPattern = regexp.MustCompile(`(?i)^\s*CONTAINER\s*=\s*(.*)$`)
-	templateIdentPattern   = regexp.MustCompile(`(?i)\b[a-z_][a-z0-9_]*\b`)
+	templateItemKeys = toSet("ITEM", "ITEMNEWBIE", "BUY", "SELL")
 )
 
 func main() {
@@ -157,17 +172,15 @@ func main() {
 	var issues []lintIssue
 
 	scannedFiles := 0
-	filesWithIssues := make(map[string]bool)
-
 	fmt.Println("=== SPHERE SCP LINT (Go Action) ===")
 
 	err := filepath.WalkDir(scriptsRoot, func(path string, d os.DirEntry, walkErr error) error {
 		if walkErr != nil {
-			issues = append(issues, lintIssue{file: path, line: 1, kind: "CRITICAL", msg: walkErr.Error()})
+			issues = append(issues, lintIssue{file: toRelative(path), line: 1, kind: "CRITICAL", msg: walkErr.Error()})
 			return nil
 		}
 		if d.IsDir() {
-			if ignoredDirs[d.Name()] {
+			if ignoredDirs[strings.ToLower(d.Name())] {
 				return filepath.SkipDir
 			}
 			return nil
@@ -177,35 +190,27 @@ func main() {
 		}
 		scannedFiles++
 
-		fileIssues := lintScriptFile(path, defLocations, defnameLocations, idLocations, &refUses)
-		if len(fileIssues) > 0 {
-			for _, issue := range fileIssues {
-				filesWithIssues[issue.file] = true
-			}
-			issues = append(issues, fileIssues...)
-		}
+		issues = append(issues, lintScriptFile(path, defLocations, defnameLocations, idLocations, &refUses)...)
 		return nil
 	})
 	if err != nil {
 		issues = append(issues, lintIssue{file: scriptsRoot, line: 1, kind: "CRITICAL", msg: err.Error()})
 	}
 
-	undefinedIssues := findUndefinedReferences(refUses, defLocations, defnameLocations, idLocations)
-	if len(undefinedIssues) > 0 {
-		for _, issue := range undefinedIssues {
-			filesWithIssues[issue.file] = true
-		}
-		issues = append(issues, undefinedIssues...)
-	}
+	issues = append(issues, findUndefinedReferences(refUses, defLocations, defnameLocations, idLocations)...)
 
+	filesWithIssues := make(map[string]bool)
+	out := bufio.NewWriter(os.Stdout)
 	for _, issue := range issues {
-		printError(issue)
+		filesWithIssues[issue.file] = true
+		printError(out, issue)
 	}
 
-	fmt.Println("---------------------------------------------")
-	fmt.Printf("Files scanned: %d\n", scannedFiles)
-	fmt.Printf("Files with errors: %d\n", len(filesWithIssues))
-	fmt.Printf("Total errors: %d\n", len(issues))
+	fmt.Fprintln(out, "---------------------------------------------")
+	fmt.Fprintf(out, "Files scanned: %d\n", scannedFiles)
+	fmt.Fprintf(out, "Files with errors: %d\n", len(filesWithIssues))
+	fmt.Fprintf(out, "Total errors: %d\n", len(issues))
+	out.Flush()
 
 	if len(issues) > 0 {
 		os.Exit(1)
@@ -216,221 +221,261 @@ func lintScriptFile(path string, defIndex map[string]definitionLocation, defname
 	var issues []lintIssue
 	var stack []blockState
 	inTextBlock := false
-	currentSection := ""
+	inTrigger := false
+	foundEOF := false
+	section := ""
 
 	rel := toRelative(path)
 
-	file, err := os.Open(path)
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return []lintIssue{{file: rel, line: 1, kind: "CRITICAL", msg: err.Error()}}
 	}
-	defer file.Close()
 
-	scanner := bufio.NewScanner(file)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	rest := strings.TrimPrefix(string(data), "\ufeff")
 	lineNum := 0
-	lastNonEmpty := ""
 
-	for scanner.Scan() {
+	for rest != "" {
+		var raw string
+		raw, rest, _ = strings.Cut(rest, "\n")
 		lineNum++
-		raw := scanner.Text()
-		if lineNum == 1 {
-			raw = strings.TrimPrefix(raw, "\ufeff")
-		}
 		cleaned := cleanLine(raw)
-		if cleaned != "" {
-			lastNonEmpty = cleaned
-		}
 		if cleaned == "" {
 			continue
 		}
 
-		if inTextBlock {
-			if hasLeadingWhitespace(raw) {
+		// Sphere stops reading the file at [EOF].
+		if foundEOF {
+			if strings.EqualFold(cleaned, "[EOF]") {
 				continue
 			}
-			if !defHeaderPattern.MatchString(cleaned) && !commentHeaderPattern.MatchString(cleaned) {
-				continue
-			}
+			issues = appendError(issues, rel, lineNum, "CRITICAL", "CRITICAL: text found after [EOF].")
+			break
 		}
 
-		if commentHeaderPattern.MatchString(cleaned) {
-			issues = appendUnclosedStackErrors(issues, stack, rel, lineNum, " before new section.", false)
-			inTextBlock = true
-			stack = nil
+		isHeader := cleaned[0] == '['
+		if inTextBlock && (!isHeader || hasLeadingWhitespace(raw)) {
 			continue
 		}
 
-		if defMatch := defHeaderPattern.FindStringSubmatch(cleaned); len(defMatch) == 3 {
+		if isHeader {
+			name, args, trailing, closed := parseHeader(cleaned)
+			if !closed {
+				issues = appendError(issues, rel, lineNum, "SYNTAX", "SYNTAX: brackets -> unclosed: [")
+			}
+			if name == "EOF" {
+				foundEOF = true
+				if trailing != "" {
+					issues = appendError(issues, rel, lineNum, "CRITICAL", "CRITICAL: text found after [EOF].")
+				}
+				continue
+			}
+
 			issues = appendUnclosedStackErrors(issues, stack, rel, lineNum, " before new section.", false)
-			defType := strings.ToUpper(defMatch[1])
-			defArgs := strings.TrimSpace(defMatch[2])
-			currentSection = defType
-			if defType == "BOOK" || defType == "COMMENT" {
+			stack = nil
+			section = name
+			inTrigger = false
+			inTextBlock = textSections[name] || (name == "DIALOG" && dialogPart(args) == "TEXT")
+			if !knownSections[name] {
+				issues = appendError(issues, rel, lineNum, "SYNTAX", fmt.Sprintf("SYNTAX: unknown section '%s'", name))
 				inTextBlock = true
-			} else {
-				inTextBlock = false
 			}
-			if trackDefTypes[defType] {
-				fields := strings.Fields(defArgs)
-				id := ""
-				if len(fields) > 0 {
-					id = strings.ToUpper(fields[0])
-				}
-				if id != "" {
-					recordIdentifier(idIndex, id, rel, lineNum)
-					key := defType + " " + id
-					if defType == "DIALOG" && len(fields) > 1 {
-						subType := strings.ToUpper(fields[1])
-						if subType == "TEXT" || subType == "BUTTON" {
-							key = key + " " + subType
-						}
-					}
-					if prev, ok := defIndex[key]; ok {
-						issues = append(issues, lintIssue{
-							file: rel,
-							line: lineNum,
-							kind: "DUPLICATE",
-							msg:  fmt.Sprintf("DUPLICATE: '%s' already defined at %s:%d.", key, prev.file, prev.line),
-						})
-					} else {
-						defIndex[key] = definitionLocation{file: rel, line: lineNum}
-					}
-				}
+			if trackDefTypes[name] {
+				issues = recordDefinition(issues, name, args, rel, lineNum, defIndex, idIndex)
 			}
-			stack = nil
 			continue
 		}
 
-		if triggerPattern.MatchString(cleaned) {
-			inTextBlock = false
-			currentSection = ""
+		key, args, isAssignment := splitKey(cleaned)
+		upperKey := strings.ToUpper(key)
+
+		if upperKey == "ON" && isAssignment && args != "" {
 			issues = appendUnclosedStackErrors(issues, stack, rel, lineNum, " before new trigger.", false)
 			stack = nil
+			inTrigger = true
+			if section == "MENU" || section == "SKILLMENU" {
+				collectReferenceUses(firstField(args), rel, lineNum, false, references)
+			}
 			continue
 		}
 
-		if inTextBlock {
+		if isDefnameSection(section) {
+			recordDefName(defnameIndex, key, rel, lineNum)
+		}
+
+		if upperKey == "DEFNAME" || upperKey == "DEFNAME2" {
+			if name := strings.ToUpper(firstField(args)); name != "" {
+				recordDefName(defnameIndex, name, rel, lineNum)
+				if !inTrigger && (section == "ITEMDEF" || section == "CHARDEF" || section == "TEMPLATE") {
+					defKey := section + " " + name
+					if _, ok := defIndex[defKey]; !ok {
+						defIndex[defKey] = definitionLocation{file: rel, line: lineNum}
+					}
+				}
+			}
+		}
+
+		if isTextKeyword(key) {
+			collectReferenceUses(cleaned, rel, lineNum, true, references)
 			continue
 		}
 
-		if isDefnameSection(currentSection) {
-			fields := strings.Fields(cleaned)
-			if len(fields) > 0 {
-				recordDefName(defnameIndex, fields[0], rel, lineNum)
-			}
+		if bracketErr := checkBrackets(cleaned); bracketErr != "" {
+			issues = appendError(issues, rel, lineNum, "SYNTAX", "SYNTAX: brackets -> "+bracketErr)
 		}
 
-		if name := parseDefnameAssignment(cleaned); name != "" {
-			upperName := strings.ToUpper(name)
-			recordDefName(defnameIndex, upperName, rel, lineNum)
-			if currentSection == "ITEMDEF" || currentSection == "CHARDEF" || currentSection == "TEMPLATE" {
-				key := currentSection + " " + upperName
-				if _, ok := defIndex[key]; !ok {
-					defIndex[key] = definitionLocation{file: rel, line: lineNum}
-				}
-			}
+		if keyword, _, ok := strings.Cut(upperKey, "("); ok && isConditionKeyword(keyword) {
+			issues = appendError(issues, rel, lineNum, "SYNTAX", fmt.Sprintf("SYNTAX: missing space after '%s'", keyword))
+			upperKey, args, isAssignment = keyword, cleaned[len(keyword):], false
 		}
 
-		token := firstToken(cleaned)
-		upperToken := strings.ToUpper(token)
-		isWriteFile := hasPrefixFold(cleaned, "SERV.WRITEFILE ")
-		isTextLine := isTextKeyword(token)
-		isFlowControl := upperToken == "IF" || upperToken == "ELIF" || upperToken == "ELSEIF" || upperToken == "WHILE"
-		isAssignment := strings.Contains(cleaned, "=") && !isFlowControl
-
-		if !isTextLine && !isWriteFile {
-			if bracketErr := checkBrackets(cleaned); bracketErr != "" {
-				issues = appendError(issues, rel, lineNum, "SYNTAX", "SYNTAX: brackets -> "+bracketErr)
-			}
+		if !isAssignment {
+			issues, stack = checkFlowControl(issues, stack, upperKey, args, rel, lineNum)
 		}
 
-		if !isTextLine && !isAssignment {
-			if upperToken == "DORAN" {
-				issues = appendError(issues, rel, lineNum, "TYPO", "TYPO: 'DORAN' found. Did you mean 'DORAND'?")
-			}
-			if upperToken == "EN" {
-				issues = appendError(issues, rel, lineNum, "TYPO", "TYPO: 'EN' found. Did you mean 'ENDO', 'ENDDO', or 'ENDIF'?")
-			}
-			if upperToken == "IF" && strings.TrimSpace(cleaned) == "IF" {
-				issues = appendError(issues, rel, lineNum, "LOGIC", "LOGIC: empty 'IF' statement.")
-			}
-			if upperToken == "ELSEIF" && strings.TrimSpace(cleaned) == "ELSEIF" {
-				issues = appendError(issues, rel, lineNum, "LOGIC", "LOGIC: empty 'ELSEIF' statement.")
-			}
-			if upperToken == "ELIF" && strings.TrimSpace(cleaned) == "ELIF" {
-				issues = appendError(issues, rel, lineNum, "LOGIC", "LOGIC: empty 'ELIF' statement.")
-			}
-			trimmed := strings.TrimSpace(cleaned)
-			if strings.HasPrefix(trimmed, "[EOF]") && trimmed != "[EOF]" {
-				issues = appendError(issues, rel, lineNum, "CRITICAL", "CRITICAL: text found after [EOF].")
-			}
-
-			if upperToken != "" {
-				fieldCount := countFields(cleaned, 2)
-				if fieldCount < 2 {
-					if msg, ok := missingArgMessages[upperToken]; ok {
-						issues = appendError(issues, rel, lineNum, "LOGIC", msg)
-					} else if forArgTokens[upperToken] {
-						issues = appendError(issues, rel, lineNum, "LOGIC", fmt.Sprintf("LOGIC: %s missing argument", upperToken))
-					}
-				}
-
-				if endToken := normalizeEndToken(upperToken); endToken != "" {
-					if len(stack) == 0 {
-						issues = appendError(issues, rel, lineNum, "BLOCK", fmt.Sprintf("BLOCK: '%s' without opening block.", upperToken))
-					} else {
-						last := stack[len(stack)-1]
-						stack = stack[:len(stack)-1]
-						expected := blockStartToEnd[last.typ]
-						if endToken != expected {
-							issues = appendError(issues, rel, lineNum, "BLOCK", fmt.Sprintf("BLOCK: mismatch. '%s' closed by '%s' (expected %s).", last.typ, upperToken, expected))
-						}
-					}
-					continue
-				}
-
-				if upperToken == "ELSE" || upperToken == "ELIF" || upperToken == "ELSEIF" {
-					if len(stack) == 0 || stack[len(stack)-1].typ != "IF" {
-						issues = appendError(issues, rel, lineNum, "BLOCK", fmt.Sprintf("BLOCK: '%s' without matching IF.", upperToken))
-					}
-					continue
-				}
-
-				if endToken := blockStartToEnd[upperToken]; endToken != "" {
-					stack = append(stack, blockState{typ: upperToken, line: lineNum})
-					continue
-				}
-			}
+		if section == "TEMPLATE" {
+			issues = append(issues, validateTemplateLine(upperKey, args, isAssignment, rel, lineNum)...)
+			collectTemplateReferences(upperKey, args, rel, lineNum, references)
 		}
-
-		if !isTextLine && !isWriteFile {
-			if currentSection == "TEMPLATE" {
-				issues = append(issues, validateTemplateLine(cleaned, rel, lineNum)...)
-				collectTemplateReferences(cleaned, rel, lineNum, references)
-			}
-			if !isAliasSection(currentSection) {
-				collectReferenceUses(cleaned, rel, lineNum, references)
-			}
+		if !isAliasSection(section) {
+			collectReferenceUses(cleaned, rel, lineNum, false, references)
 		}
 	}
 
-	if scanErr := scanner.Err(); scanErr != nil {
-		issues = appendError(issues, rel, lineNum, "CRITICAL", scanErr.Error())
+	if lineNum == 0 {
+		lineNum = 1
 	}
-
-	if strings.ToUpper(strings.TrimSpace(lastNonEmpty)) != "[EOF]" {
-		if lineNum == 0 {
-			lineNum = 1
-		}
+	if !foundEOF {
 		issues = appendError(issues, rel, lineNum, "CRITICAL", "CRITICAL: missing [EOF] at end of file.")
 	}
 
-	if len(stack) > 0 {
-		issues = appendUnclosedStackErrors(issues, stack, rel, lineNum, ".", true)
+	return appendUnclosedStackErrors(issues, stack, rel, lineNum, ".", true)
+}
+
+func checkFlowControl(issues []lintIssue, stack []blockState, keyword, args, rel string, lineNum int) ([]lintIssue, []blockState) {
+	switch keyword {
+	case "DORAN":
+		issues = appendError(issues, rel, lineNum, "TYPO", "TYPO: 'DORAN' found. Did you mean 'DORAND'?")
+	case "EN":
+		issues = appendError(issues, rel, lineNum, "TYPO", "TYPO: 'EN' found. Did you mean 'END', 'ENDDO', or 'ENDIF'?")
+	case "ENDO", "ENDOR":
+		issues = appendError(issues, rel, lineNum, "TYPO", fmt.Sprintf("TYPO: '%s' found. Did you mean 'ENDDO'?", keyword))
+	case "IF", "ELIF", "ELSEIF":
+		if args == "" {
+			issues = appendError(issues, rel, lineNum, "LOGIC", fmt.Sprintf("LOGIC: empty '%s' statement.", keyword))
+		}
+	case "ELSE":
+		if next, _, _ := splitKey(args); strings.EqualFold(next, "IF") || hasPrefixFold(next, "IF(") {
+			issues = appendError(issues, rel, lineNum, "LOGIC", "LOGIC: 'ELSE IF' ignores its condition. Did you mean 'ELSEIF'?")
+		}
 	}
 
+	if args == "" {
+		if msg, ok := missingArgMessages[keyword]; ok {
+			issues = appendError(issues, rel, lineNum, "LOGIC", msg)
+		} else if forArgTokens[keyword] {
+			issues = appendError(issues, rel, lineNum, "LOGIC", fmt.Sprintf("LOGIC: %s missing argument", keyword))
+		}
+	}
+
+	if endToken := normalizeEndToken(keyword); endToken != "" {
+		if len(stack) == 0 {
+			return appendError(issues, rel, lineNum, "BLOCK", fmt.Sprintf("BLOCK: '%s' without opening block.", keyword)), stack
+		}
+		last := stack[len(stack)-1]
+		if expected := blockStartToEnd[last.typ]; !closesBlock(last.typ, endToken) {
+			issues = appendError(issues, rel, lineNum, "BLOCK", fmt.Sprintf("BLOCK: mismatch. '%s' closed by '%s' (expected %s).", last.typ, keyword, expected))
+		}
+		return issues, stack[:len(stack)-1]
+	}
+
+	if keyword == "ELSE" || keyword == "ELIF" || keyword == "ELSEIF" {
+		if len(stack) == 0 || stack[len(stack)-1].typ != "IF" {
+			issues = appendError(issues, rel, lineNum, "BLOCK", fmt.Sprintf("BLOCK: '%s' without matching IF.", keyword))
+		}
+		return issues, stack
+	}
+
+	if blockStartToEnd[keyword] != "" {
+		stack = append(stack, blockState{typ: keyword, line: lineNum})
+	}
+	return issues, stack
+}
+
+func recordDefinition(issues []lintIssue, defType, args, rel string, lineNum int, defIndex, idIndex map[string]definitionLocation) []lintIssue {
+	fields := strings.Fields(strings.ToUpper(args))
+	if len(fields) == 0 {
+		return issues
+	}
+	id := fields[0]
+	recordIdentifier(idIndex, id, rel, lineNum)
+
+	suffix := ""
+	switch defType {
+	case "DIALOG":
+		if part := dialogPart(args); part != "" {
+			suffix = " " + part
+		}
+	case "REGIONTYPE":
+		// The same region type can be defined once per landtile type.
+		if len(fields) > 1 {
+			suffix = " " + fields[1]
+		}
+	}
+
+	key := defType + " " + normalizeID(id) + suffix
+	if prev, ok := defIndex[key]; ok {
+		return appendError(issues, rel, lineNum, "DUPLICATE",
+			fmt.Sprintf("DUPLICATE: '%s %s%s' already defined at %s:%d.", defType, id, suffix, prev.file, prev.line))
+	}
+	defIndex[key] = definitionLocation{file: rel, line: lineNum}
 	return issues
+}
+
+// normalizeID makes equivalent numeric IDs comparable: a leading 0 means hexadecimal in Sphere.
+func normalizeID(id string) string {
+	if id[0] < '0' || id[0] > '9' {
+		return id
+	}
+	base := 10
+	if id[0] == '0' {
+		base = 16
+	}
+	n, err := strconv.ParseUint(id, base, 64)
+	if err != nil {
+		return id
+	}
+	return "0" + strings.ToUpper(strconv.FormatUint(n, 16))
+}
+
+func dialogPart(args string) string {
+	fields := strings.Fields(strings.ToUpper(args))
+	if len(fields) > 1 && (fields[1] == "TEXT" || fields[1] == "BUTTON" || fields[1] == "PREBUTTON") {
+		return fields[1]
+	}
+	return ""
+}
+
+func parseHeader(line string) (name, args, trailing string, closed bool) {
+	inner, trailing, closed := strings.Cut(line[1:], "]")
+	name, args, _ = splitKey(inner)
+	return strings.ToUpper(name), args, strings.TrimSpace(trailing), closed
+}
+
+// splitKey splits a line into key and arguments using the same separators as Sphere.
+func splitKey(line string) (key, args string, isAssignment bool) {
+	line = strings.TrimSpace(line)
+	i := strings.IndexAny(line, "=, \t")
+	if i < 0 {
+		return line, "", false
+	}
+	key = line[:i]
+	args = strings.TrimLeft(line[i:], " \t")
+	if args[0] == '=' || args[0] == ',' {
+		isAssignment = args[0] == '='
+		args = strings.TrimSpace(args[1:])
+	}
+	return key, args, isAssignment
 }
 
 type blockState struct {
@@ -448,8 +493,18 @@ func hasExtension(path string, exts []string) bool {
 }
 
 func cleanLine(line string) string {
-	if idx := strings.Index(line, "//"); idx >= 0 {
-		line = line[:idx]
+	for start := 0; ; {
+		idx := strings.Index(line[start:], "//")
+		if idx < 0 {
+			break
+		}
+		idx += start
+		if idx == 0 || line[idx-1] != ':' {
+			line = line[:idx]
+			break
+		}
+		// "://" belongs to a URL, not to a comment.
+		start = idx + 2
 	}
 	return strings.TrimSpace(line)
 }
@@ -461,23 +516,25 @@ func hasLeadingWhitespace(line string) bool {
 	return line[0] == ' ' || line[0] == '\t'
 }
 
-func firstToken(line string) string {
-	fields := strings.Fields(line)
-	if len(fields) == 0 {
-		return ""
-	}
-	return fields[0]
-}
-
 func normalizeEndToken(token string) string {
 	switch token {
-	case "ENDIF", "ENDWHILE", "ENDFOR", "ENDDO", "END":
+	case "ENDIF", "ENDWHILE", "ENDFOR", "ENDDO", "ENDRAND", "ENDSWITCH", "END":
 		return token
 	case "ENDO", "ENDOR":
 		return "ENDDO"
 	default:
 		return ""
 	}
+}
+
+func closesBlock(start, end string) bool {
+	return end == blockStartToEnd[start] ||
+		(start == "DORAND" && end == "ENDRAND") ||
+		(start == "DOSWITCH" && end == "ENDSWITCH")
+}
+
+func isConditionKeyword(keyword string) bool {
+	return keyword == "IF" || keyword == "ELIF" || keyword == "ELSEIF" || keyword == "WHILE"
 }
 
 // checkBrackets validates that (), [] and {} are balanced on a line.
@@ -491,34 +548,39 @@ func normalizeEndToken(token string) string {
 // inside a valid template expression are themselves balanced, so counting them
 // blindly across the whole line is both simpler and correct.
 func checkBrackets(line string) string {
-	stack := make([]rune, 0, 8)
+	var buf [16]byte
+	stack := buf[:0]
 	for i := 0; i < len(line); i++ {
 		ch := line[i]
+		var open byte
 		switch ch {
 		case '(', '[', '{':
-			stack = append(stack, rune(ch))
-		case ')', ']', '}':
-			if len(stack) == 0 {
-				return fmt.Sprintf("unexpected closing '%c'", ch)
-			}
-			expected := bracketPairs[rune(ch)]
-			if stack[len(stack)-1] != expected {
-				return fmt.Sprintf("expected closing '%c' but found '%c'", stack[len(stack)-1], ch)
-			}
-			stack = stack[:len(stack)-1]
+			stack = append(stack, ch)
+			continue
+		case ')':
+			open = '('
+		case ']':
+			open = '['
+		case '}':
+			open = '{'
+		default:
+			continue
 		}
+		if len(stack) == 0 {
+			return fmt.Sprintf("unexpected closing '%c'", ch)
+		}
+		if last := stack[len(stack)-1]; last != open {
+			return fmt.Sprintf("expected closing for '%c' but found '%c'", last, ch)
+		}
+		stack = stack[:len(stack)-1]
 	}
 	if len(stack) > 0 {
-		parts := make([]string, 0, len(stack))
-		for _, ch := range stack {
-			parts = append(parts, string(ch))
-		}
-		return "unclosed: " + strings.Join(parts, ", ")
+		return "unclosed: " + strings.Join(strings.Split(string(stack), ""), ", ")
 	}
 	return ""
 }
 
-func printError(e lintIssue) {
+func printError(w io.Writer, e lintIssue) {
 	if e.line <= 0 {
 		e.line = 1
 	}
@@ -527,28 +589,24 @@ func printError(e lintIssue) {
 		if e.file != "" {
 			msg = fmt.Sprintf("%s:%d: %s", e.file, e.line, msg)
 		}
-		fmt.Printf("::error file=%s,line=%d::%s\n", e.file, e.line, escapeAnnotation(msg))
+		fmt.Fprintf(w, "::error file=%s,line=%d::%s\n", annotationPropertyEscaper.Replace(e.file), e.line, annotationEscaper.Replace(msg))
 		return
 	}
 	if e.file != "" {
-		fmt.Printf("ERROR %s:%d: %s\n", e.file, e.line, e.msg)
+		fmt.Fprintf(w, "ERROR %s:%d: %s\n", e.file, e.line, e.msg)
 		return
 	}
-	fmt.Printf("ERROR %s\n", e.msg)
+	fmt.Fprintf(w, "ERROR %s\n", e.msg)
 }
 
 func isGitHubActions() bool {
 	return os.Getenv("GITHUB_ACTIONS") == "true"
 }
 
-func escapeAnnotation(msg string) string {
-	replacer := strings.NewReplacer(
-		"%", "%25",
-		"\r", "%0D",
-		"\n", "%0A",
-	)
-	return replacer.Replace(msg)
-}
+var (
+	annotationEscaper         = strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A")
+	annotationPropertyEscaper = strings.NewReplacer("%", "%25", "\r", "%0D", "\n", "%0A", ":", "%3A", ",", "%2C")
+)
 
 func toRelative(path string) string {
 	rel, err := filepath.Rel(scriptsRoot, path)
@@ -579,126 +637,136 @@ func appendError(errors []lintIssue, rel string, lineNum int, kind, msg string) 
 	return append(errors, lintIssue{file: rel, line: lineNum, kind: kind, msg: msg})
 }
 
-func countFields(line string, max int) int {
-	count := 0
-	inField := false
-	for i := 0; i < len(line); i++ {
-		if line[i] == ' ' || line[i] == '\t' || line[i] == '\r' || line[i] == '\n' {
-			if inField {
-				inField = false
-			}
-			continue
-		}
-		if !inField {
-			count++
-			if max > 0 && count >= max {
-				return count
-			}
-			inField = true
-		}
-	}
-	return count
-}
-
 func hasPrefixFold(s, prefix string) bool {
-	if len(s) < len(prefix) {
-		return false
-	}
-	for i := 0; i < len(prefix); i++ {
-		sc := s[i]
-		pc := prefix[i]
-		if sc == pc {
-			continue
-		}
-		if 'a' <= sc && sc <= 'z' {
-			sc = sc - 'a' + 'A'
-		}
-		if 'a' <= pc && pc <= 'z' {
-			pc = pc - 'a' + 'A'
-		}
-		if sc != pc {
-			return false
-		}
-	}
-	return true
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
-func isTextKeyword(token string) bool {
-	if token == "" {
-		return false
+func toSet(values ...string) map[string]bool {
+	set := make(map[string]bool, len(values))
+	for _, value := range values {
+		set[value] = true
 	}
-	lastDot := strings.LastIndexByte(token, '.')
-	if lastDot >= 0 && lastDot+1 < len(token) {
-		token = token[lastDot+1:]
-	}
-	return textKeywords[strings.ToUpper(token)]
+	return set
 }
 
-func collectReferenceUses(line, file string, lineNum int, references *[]referenceUse) {
-	for _, pattern := range refPatterns {
-		indices := pattern.re.FindAllStringIndex(line, -1)
-		for _, idx := range indices {
-			match := line[idx[0]:idx[1]]
-			if shouldSkipDynamicID(line, idx[1], match) {
-				continue
-			}
-			if precededByDataMember(line, idx[0]) {
-				continue
-			}
-			*references = append(*references, referenceUse{
-				file:     file,
-				line:     lineNum,
-				defTypes: pattern.defTypes,
-				id:       strings.ToUpper(match),
-			})
-		}
-	}
+func isTextKeyword(key string) bool {
+	member := key[strings.LastIndexByte(key, '.')+1:]
+	return textKeywords[strings.ToUpper(member)] && !precededByDataMember(key, len(key)-len(member))
 }
 
-func collectTemplateReferences(line, file string, lineNum int, references *[]referenceUse) {
-	if match := itemAssignPattern.FindStringSubmatch(line); len(match) == 2 {
-		for _, ident := range extractTemplateIdentifiers(match[1]) {
-			*references = append(*references, referenceUse{
-				file:     file,
-				line:     lineNum,
-				defTypes: []string{"ITEMDEF", "TEMPLATE"},
-				id:       strings.ToUpper(ident),
-			})
-		}
+// nextWord returns the bounds of the next identifier at or after pos, or start == len(line) if there is none.
+func nextWord(line string, pos int) (start, end int) {
+	for pos < len(line) && !isWordByte(line[pos]) {
+		pos++
+	}
+	start = pos
+	for pos < len(line) && isWordByte(line[pos]) {
+		pos++
+	}
+	return start, pos
+}
+
+// collectReferenceUses records identifiers with a known prefix (i_, c_, f_...).
+// On free text lines only the <...> expressions can hold references.
+func collectReferenceUses(line, file string, lineNum int, expressionsOnly bool, references *[]referenceUse) {
+	if strings.IndexByte(line, '_') < 0 {
 		return
 	}
-	if match := containerAssignPattern.FindStringSubmatch(line); len(match) == 2 {
-		for _, ident := range extractTemplateIdentifiers(match[1]) {
-			*references = append(*references, referenceUse{
-				file:     file,
-				line:     lineNum,
-				defTypes: []string{"ITEMDEF"},
-				id:       strings.ToUpper(ident),
-			})
+	depth, scanned := 0, 0
+	for pos := 0; pos < len(line); {
+		start, end := nextWord(line, pos)
+		if start == len(line) {
+			return
 		}
+		pos = end
+		word := line[start:end]
+		defTypes := referenceDefTypes(word)
+		if defTypes == nil {
+			continue
+		}
+		if expressionsOnly {
+			depth = angleDepth(line[scanned:start], depth)
+			scanned = start
+			if depth == 0 {
+				continue
+			}
+		}
+		// i_foo_<...> is completed at runtime.
+		if end < len(line) && line[end] == '<' {
+			continue
+		}
+		if precededByDataMember(line, start) {
+			continue
+		}
+		*references = append(*references, referenceUse{
+			file:     file,
+			line:     lineNum,
+			defTypes: defTypes,
+			id:       strings.ToUpper(word),
+		})
 	}
 }
 
-func validateTemplateLine(line, file string, lineNum int) []lintIssue {
-	var issues []lintIssue
-	if match := itemAssignPattern.FindStringSubmatch(line); len(match) == 2 {
-		value := strings.TrimSpace(match[1])
-		if value == "" {
-			issues = appendError(issues, file, lineNum, "LOGIC", "LOGIC: ITEM missing value")
-			return issues
-		}
-		issues = appendTemplateSelectorIssues(issues, file, lineNum, value)
-		return issues
+func referenceDefTypes(word string) []string {
+	i := strings.IndexByte(word, '_')
+	if i <= 0 || i == len(word)-1 || i > len("SPAWN") {
+		return nil
 	}
-	if match := containerAssignPattern.FindStringSubmatch(line); len(match) == 2 {
-		value := strings.TrimSpace(match[1])
-		if value == "" {
-			issues = appendError(issues, file, lineNum, "LOGIC", "LOGIC: CONTAINER missing value")
-			return issues
+	return refDefTypes[strings.ToUpper(word[:i])]
+}
+
+func angleDepth(text string, depth int) int {
+	for i := 0; i < len(text); i++ {
+		if text[i] == '<' {
+			depth++
+		} else if text[i] == '>' && depth > 0 {
+			depth--
 		}
-		issues = appendTemplateSelectorIssues(issues, file, lineNum, value)
 	}
-	return issues
+	return depth
+}
+
+func collectTemplateReferences(key, value, file string, lineNum int, references *[]referenceUse) {
+	var defTypes []string
+	switch {
+	case templateItemKeys[key]:
+		defTypes = templateItemDefTypes
+	case key == "CONTAINER":
+		defTypes = templateContainerDefTypes
+	default:
+		return
+	}
+	// Values with <...> are resolved at runtime.
+	if strings.IndexByte(value, '<') >= 0 {
+		return
+	}
+	for _, ident := range templateIdentifiers(value) {
+		if isTemplateSelectorToken(ident) {
+			continue
+		}
+		*references = append(*references, referenceUse{
+			file:     file,
+			line:     lineNum,
+			defTypes: defTypes,
+			id:       strings.ToUpper(ident),
+		})
+	}
+}
+
+func validateTemplateLine(key, value string, isAssignment bool, file string, lineNum int) []lintIssue {
+	if !templateItemKeys[key] && key != "CONTAINER" {
+		return nil
+	}
+	if value == "" {
+		if !isAssignment {
+			return nil
+		}
+		return appendError(nil, file, lineNum, "LOGIC", fmt.Sprintf("LOGIC: %s missing value", key))
+	}
+	if key == "ITEM" || key == "CONTAINER" {
+		return appendTemplateSelectorIssues(nil, file, lineNum, value)
+	}
+	return nil
 }
 
 func appendTemplateSelectorIssues(issues []lintIssue, file string, lineNum int, value string) []lintIssue {
@@ -742,12 +810,13 @@ func validateTemplateRanges(value string) []string {
 			if !allNumeric {
 				continue
 			}
-			if len(parts) != 2 {
-				errors = append(errors, "SYNTAX: template range selector")
+			// Longer even lists are value/weight pairs.
+			if len(parts) > 2 && len(parts)%2 != 0 {
+				errors = append(errors, "SYNTAX: template range selector -> expected {min max} or value/weight pairs")
 				continue
 			}
-			if isTemplateSpace(value[start+1]) || isTemplateSpace(value[i-1]) {
-				errors = append(errors, "SYNTAX: template range selector")
+			if len(parts) == 2 && (isTemplateSpace(value[start+1]) || isTemplateSpace(value[i-1])) {
+				errors = append(errors, "SYNTAX: template range selector -> unexpected space inside {min max}")
 			}
 		}
 	}
@@ -756,13 +825,12 @@ func validateTemplateRanges(value string) []string {
 
 func validateTemplateRSelectors(value string) []string {
 	var errors []string
-	tokens := templateIdentPattern.FindAllString(value, -1)
-	for _, token := range tokens {
+	for _, token := range templateIdentifiers(value) {
 		if !isRSelectorCandidate(token) {
 			continue
 		}
 		if !isAllDigits(token[1:]) {
-			errors = append(errors, "SYNTAX: template R selector")
+			errors = append(errors, fmt.Sprintf("SYNTAX: template R selector -> '%s'", token))
 		}
 	}
 	return errors
@@ -795,20 +863,14 @@ func isAllDigits(value string) bool {
 	return true
 }
 
-func extractTemplateIdentifiers(value string) []string {
-	if value == "" {
-		return nil
-	}
-	idents := templateIdentPattern.FindAllString(value, -1)
-	if len(idents) == 0 {
-		return nil
-	}
-	result := make([]string, 0, len(idents))
-	for _, ident := range idents {
-		if isTemplateSelectorToken(ident) {
-			continue
+func templateIdentifiers(value string) []string {
+	var result []string
+	for pos := 0; pos < len(value); {
+		start, end := nextWord(value, pos)
+		if start < end && (value[start] < '0' || value[start] > '9') {
+			result = append(result, value[start:end])
 		}
-		result = append(result, ident)
+		pos = end
 	}
 	return result
 }
@@ -830,36 +892,31 @@ func isTemplateSelectorToken(token string) bool {
 }
 
 // precededByDataMember reports whether the identifier starting at start is a
-// member access on a data-storage accessor (TAG0.foo, VAR.foo, LOCAL.foo, ...).
+// member access on a data-storage accessor (TAG0.foo, VAR.a.foo, LOCAL.foo, ...).
 // Such members are arbitrary names, not references to definitions.
 func precededByDataMember(line string, start int) bool {
-	if start == 0 || line[start-1] != '.' {
-		return false
+	for start > 0 && line[start-1] == '.' {
+		end := start - 1
+		start = end
+		for start > 0 && isWordByte(line[start-1]) {
+			start--
+		}
+		if dataMemberPrefixes[strings.ToUpper(line[start:end])] {
+			return true
+		}
 	}
-	dot := start - 1
-	i := dot - 1
-	for i >= 0 && isWordByte(line[i]) {
-		i--
-	}
-	if i+1 >= dot {
-		return false
-	}
-	word := strings.ToUpper(line[i+1 : dot])
-	return dataMemberPrefixes[word]
+	return false
 }
 
+// isWordByte accepts non-ASCII bytes because Sphere allows them in names.
 func isWordByte(b byte) bool {
-	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_'
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_' || b >= 0x80
 }
 
-func shouldSkipDynamicID(line string, end int, match string) bool {
-	if end >= len(line) || line[end] != '<' {
-		return false
-	}
-	if len(match) == 0 || match[len(match)-1] != '_' {
-		return false
-	}
-	return true
+type referenceKey struct {
+	file string
+	line int
+	id   string
 }
 
 func findUndefinedReferences(references []referenceUse, defIndex map[string]definitionLocation, defnameIndex map[string]definitionLocation, idIndex map[string]definitionLocation) []lintIssue {
@@ -867,7 +924,7 @@ func findUndefinedReferences(references []referenceUse, defIndex map[string]defi
 		return nil
 	}
 	var errors []lintIssue
-	seen := make(map[string]bool)
+	seen := make(map[referenceKey]bool)
 	for _, ref := range references {
 		if _, ok := defnameIndex[ref.id]; ok {
 			continue
@@ -887,7 +944,7 @@ func findUndefinedReferences(references []referenceUse, defIndex map[string]defi
 			continue
 		}
 		typeLabel := strings.Join(ref.defTypes, "/")
-		errKey := ref.file + ":" + fmt.Sprintf("%d", ref.line) + ":" + ref.id + ":" + typeLabel
+		errKey := referenceKey{file: ref.file, line: ref.line, id: ref.id}
 		if seen[errKey] {
 			continue
 		}
@@ -900,18 +957,6 @@ func findUndefinedReferences(references []referenceUse, defIndex map[string]defi
 		})
 	}
 	return errors
-}
-
-func parseDefnameAssignment(line string) string {
-	if hasPrefixFold(line, "DEFNAME=") {
-		value := strings.TrimSpace(line[len("DEFNAME="):])
-		return firstField(value)
-	}
-	if hasPrefixFold(line, "DEFNAME2=") {
-		value := strings.TrimSpace(line[len("DEFNAME2="):])
-		return firstField(value)
-	}
-	return ""
 }
 
 func firstField(value string) string {
@@ -952,5 +997,5 @@ func isAliasSection(section string) bool {
 }
 
 func isDefnameSection(section string) bool {
-	return section == "DEFNAME" || isAliasSection(section)
+	return section == "DEFNAME" || section == "TYPEDEFS" || isAliasSection(section)
 }
