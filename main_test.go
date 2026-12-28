@@ -337,8 +337,7 @@ func TestLintTemplateChecks(t *testing.T) {
 			"[EOF]",
 		)
 
-		errs := lintFromContent(t, "template_range_spacing.scp", content)
-		assertHasMessage(t, errs, "SYNTAX: template range selector")
+		assertNoErrors(t, lintFromContent(t, "template_range_spacing.scp", content), "spaces inside a range")
 	})
 
 	t.Run("TemplateRangeCount", func(t *testing.T) {
@@ -489,6 +488,194 @@ func TestLintMultidefReference(t *testing.T) {
 	)
 
 	assertNoErrors(t, lintFromContent(t, "multidef_reference.scp", content), "multidef reference")
+}
+
+func TestLintFlowControl(t *testing.T) {
+	valid := map[string][]string{
+		"EqualsInArguments": {
+			"DOSWITCH <eval (<argn1>==1)>",
+			"RETURN 0",
+			"ENDDO",
+			"FOR n 0 <eval (<argn1> >= 3)>",
+			"ENDFOR",
+		},
+		"AlternativeEndTokens": {
+			"DORAND 1",
+			"RETURN 0",
+			"ENDRAND",
+			"DOSWITCH 0",
+			"RETURN 0",
+			"ENDSWITCH",
+		},
+		"ForTimerF":         {"FORTIMERF f_test", "ENDFOR"},
+		"EndClosesAnyBlock": {"FORCHARS 5", "WHILE 1", "IF 1", "END", "END", "END"},
+	}
+	for name, lines := range valid {
+		t.Run(name, func(t *testing.T) {
+			assertNoErrors(t, lintFunction(t, lines...), name)
+		})
+	}
+
+	invalid := []struct {
+		name    string
+		lines   []string
+		message string
+	}{
+		{"LowercaseEmptyIf", []string{"if", "endif"}, "LOGIC: empty 'IF' statement."},
+		{"ElseIf", []string{"IF 1", "ELSE IF (2)", "ENDIF"}, "LOGIC: 'ELSE IF' ignores its condition"},
+		{"MissingSpace", []string{"IF(1==1)", "ENDIF"}, "SYNTAX: missing space after 'IF'"},
+		{"MismatchedEnd", []string{"IF 1", "ENDFOR"}, "BLOCK: mismatch. 'IF' closed by 'ENDFOR'"},
+		{"Endo", []string{"DORAND 1", "RETURN 0", "ENDO"}, "TYPO: 'ENDO' found"},
+	}
+	for _, tc := range invalid {
+		t.Run(tc.name, func(t *testing.T) {
+			errs := lintFunction(t, tc.lines...)
+			if len(errs) != 1 {
+				t.Fatalf("expected 1 error, got %v", errs)
+			}
+			assertHasMessage(t, errs, tc.message)
+		})
+	}
+}
+
+func TestLintReferencesInAllLines(t *testing.T) {
+	lines := []string{
+		"IF (<f_missing>)",
+		"WHILE <f_missing>",
+		"SRC.EVENTS +f_missing",
+		"SRC.SYSMESSAGE Hello <f_missing>",
+	}
+	for _, line := range lines {
+		assertHasMessage(t, lintFunction(t, line), "UNDECLARED: 'F_MISSING'")
+	}
+
+	content := joinLines("[SKILLMENU sm_test]", "Title", "ON=i_missing <name>", "[EOF]")
+	assertHasMessage(t, lintFromContent(t, "skillmenu.scp", content), "UNDECLARED: 'I_MISSING'")
+}
+
+func TestLintIgnoredReferences(t *testing.T) {
+	assertNoErrors(t, lintFunction(t,
+		"TAG.a.f_missing=1",
+		"FLOAT.s_missing=1.0",
+		"IF (<DEF0.i_missing>)",
+		"ENDIF",
+		"SRC.SYSMESSAGE f_missing is plain text :)",
+		"SRC.NEWITEM i_dynamic<ARGN1>",
+	), "ignored references")
+}
+
+func TestLintDefnameSyntax(t *testing.T) {
+	content := joinLines(
+		"[DEFNAME aliases]",
+		"i_alias=i_real",
+		"f_Coordonn\u00e9es \"text\"",
+		"[ITEMDEF 01]",
+		"DEFNAME = i_real",
+		"[ITEMDEF 02]",
+		"defname i_other",
+		"[ITEMDEF 03]",
+		"RESOURCES=1 i_alias, 1 i_other",
+		"[TYPEDEFS]",
+		"t_custom 200",
+		"[ITEMDEF 04]",
+		"TYPE=t_custom",
+		"[EOF]",
+	)
+
+	assertNoErrors(t, lintFromContent(t, "defname_syntax.scp", content), "defname syntax")
+}
+
+func TestLintTextContent(t *testing.T) {
+	content := joinLines(
+		"[DIALOG d_test]",
+		"0,0",
+		"[DIALOG d_test TEXT]",
+		"Smile :)",
+		"End",
+		"[NAMES names_test]",
+		"1",
+		"Else",
+		"[RESOURCES]",
+		"items/i_weapons.scp",
+		"[ITEMDEF i_test]",
+		"NAME=smile :)",
+		"ON=@DClick",
+		"SRC.OPENURL(https://example.com/a) // comment",
+		"[EOF]",
+	)
+
+	assertNoErrors(t, lintFromContent(t, "text_content.scp", content), "text content")
+}
+
+func TestLintSections(t *testing.T) {
+	t.Run("Unknown", func(t *testing.T) {
+		errs := lintFromContent(t, "unknown_section.scp", joinLines("[ITEMDFE i_test]", "[EOF]"))
+		assertHasMessage(t, errs, "SYNTAX: unknown section 'ITEMDFE'")
+	})
+
+	t.Run("WithoutArgumentsEndsPrevious", func(t *testing.T) {
+		content := joinLines("[TEMPLATE tm_test]", "[MOONGATES]", "ITEM=", "[EOF]")
+		assertNoErrors(t, lintFromContent(t, "no_args.scp", content), "section without arguments")
+	})
+
+	t.Run("ContentAfterEOF", func(t *testing.T) {
+		content := joinLines("[EOF]", "[FUNCTION f_a]", "[FUNCTION f_a]")
+		errs := lintFromContent(t, "after_eof.scp", content)
+		if len(errs) != 1 {
+			t.Fatalf("expected 1 error, got %v", errs)
+		}
+		assertHasMessage(t, errs, "CRITICAL: text found after [EOF].")
+	})
+
+	t.Run("RegionTypePerLandTile", func(t *testing.T) {
+		content := joinLines(
+			"[TYPEDEFS]", "t_grass 1", "t_rock 2",
+			"[REGIONTYPE r_test t_grass]", "[REGIONTYPE r_test t_rock]",
+			"[EOF]",
+		)
+		assertNoErrors(t, lintFromContent(t, "regiontype.scp", content), "region type per land tile")
+	})
+
+	t.Run("EquivalentNumericIDs", func(t *testing.T) {
+		for _, id := range []string{"044", "0044", "68"} {
+			content := joinLines("[CHARDEF 044]", "[CHARDEF "+id+"]", "[EOF]")
+			assertHasMessage(t, lintFromContent(t, "ids.scp", content), "DUPLICATE: 'CHARDEF "+id+"'")
+		}
+	})
+}
+
+func TestLintTemplateValues(t *testing.T) {
+	content := joinLines(
+		"[TEMPLATE tm_test]",
+		"ITEM=<DEF.random_item>,{10 1 20 5}",
+		"[EOF]",
+	)
+	assertNoErrors(t, lintFromContent(t, "template_values.scp", content), "dynamic item and weighted amount")
+
+	content = joinLines("[TEMPLATE tm_test]", "SELL=random_missing", "ITEM=i_missing", "[EOF]")
+	errs := lintFromContent(t, "template_refs.scp", content)
+	if len(errs) != 2 {
+		t.Fatalf("expected 2 errors, got %v", errs)
+	}
+	assertHasMessage(t, errs, "UNDECLARED: 'RANDOM_MISSING'")
+	assertHasMessage(t, errs, "UNDECLARED: 'I_MISSING'")
+}
+
+func TestPrintErrorEscapesAnnotation(t *testing.T) {
+	t.Setenv("GITHUB_ACTIONS", "true")
+	var out strings.Builder
+	printError(&out, lintIssue{file: "a,b.scp", line: 3, msg: "100%"})
+
+	want := "::error file=a%2Cb.scp,line=3::a,b.scp:3: 100%25\n"
+	if out.String() != want {
+		t.Fatalf("got %q, want %q", out.String(), want)
+	}
+}
+
+func lintFunction(t *testing.T, lines ...string) []lintIssue {
+	t.Helper()
+	content := append([]string{"[FUNCTION f_test]"}, lines...)
+	return lintFromContent(t, "function.scp", joinLines(append(content, "[EOF]")...))
 }
 
 func joinLines(lines ...string) string {

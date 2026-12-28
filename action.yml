@@ -7,6 +7,7 @@ runs:
       uses: actions/setup-go@v5
       with:
         go-version: "1.25"
+        cache: false
     - name: Build scanner
       shell: bash
       working-directory: ${{ github.action_path }}
@@ -14,4 +15,4 @@ runs:
     - name: Run scanner
       shell: bash
       working-directory: ${{ github.workspace }}
-      run: ${{ github.action_path }}/sphere-lint
+      run: '"$GITHUB_ACTION_PATH/sphere-lint"'
